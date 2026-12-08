@@ -1,0 +1,118 @@
+name: Build Resource Pack Saver
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: resource-pack-saver-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_PLATFORM: android-28
+  ANDROID_NDK_VERSION: 28.2.13676358
+  ANDROID_ABI: arm64-v8a
+
+jobs:
+  build-arm64:
+    name: Build ARM64 .levipack
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK and build tools
+        shell: bash
+        run: |
+          sdkmanager "platform-tools" "platforms;${ANDROID_PLATFORM}" "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_HOME=${ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install Ninja and PowerShell
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build powershell
+
+      - name: Check toolchain
+        shell: bash
+        run: |
+          cmake --version
+          ninja --version
+          pwsh --version
+          test -f "${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake"
+
+      - name: Build ARM64 package
+        shell: pwsh
+        run: ./scripts/package.ps1 -Abi arm64-v8a -AndroidPlatform $env:ANDROID_PLATFORM -NdkHome $env:ANDROID_NDK_HOME
+
+      - name: Validate manifest and package contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(build-arm64-v8a/*.levipack)
+          test "${#packages[@]}" -eq 1
+          package="${packages[0]}"
+          unzip -t "$package"
+          unzip -Z1 "$package" | grep -Fx "resource_pack_saver/manifest.json"
+          unzip -Z1 "$package" | grep -Fx "resource_pack_saver/libresource_pack_saver.so"
+          unzip -p "$package" resource_pack_saver/manifest.json > manifest-from-package.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          manifest = json.loads(Path("manifest-from-package.json").read_text())
+          assert manifest["type"] == "preload-native"
+          assert manifest["entry"] == "libresource_pack_saver.so"
+          assert manifest["minecraft_versions"] == ["1.26.66"]
+          print("Manifest validation passed")
+          PY
+
+      - name: Validate native library architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -p build-arm64-v8a/*.levipack resource_pack_saver/libresource_pack_saver.so > resource_pack_saver.so
+          file resource_pack_saver.so | grep -E "ARM aarch64|ARM64"
+          readelf -h resource_pack_saver.so | grep -E "Class:.*ELF64|Machine:.*AArch64"
+
+      - name: Create checksums
+        shell: bash
+        run: |
+          sha256sum build-arm64-v8a/*.levipack > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload ARM64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: resource-pack-saver-arm64-levipack
+          if-no-files-found: error
+          path: |
+            build-arm64-v8a/*.levipack
+            SHA256SUMS
+
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build-arm64-v8a/*.levipack
+            SHA256SUMS
